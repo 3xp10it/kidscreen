@@ -316,9 +316,17 @@ public class WatchService extends AccessibilityService {
         // 顺序很重要：
         // 1) 先停播放，避免"听得到声音、看不到画面"让孩子更闹
         pauseTargets();
-        killTargets();
         // 2) 立刻退回桌面，让画面消失
         performGlobalAction(GLOBAL_ACTION_HOME);
+        // 3) 延迟再杀进程：pause 是异步 Binder 调用，被限制的 app 收到 pause 后
+        //    通常要把播放进度写盘；紧接着 kill 会让这次写入来不及落盘，
+        //    解除限制后再进来就丢了进度、只能从头播。
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                killTargets();
+            }
+        }, 800L);
         // 3) 说一句提示，说完再锁屏（语音不会被锁屏打断）
         speakPrompt(new Runnable() {
             @Override
