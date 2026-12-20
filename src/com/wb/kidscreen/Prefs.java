@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /** 所有配置和运行状态都放在一个 SharedPreferences 里，服务和界面共用。 */
@@ -22,6 +23,7 @@ public class Prefs {
     public static final String KEY_SAVED_VOLUME = "saved_volume";
     public static final String KEY_PROMPT = "prompt";
     public static final String KEY_LOCK_TIP = "lock_tip_done";
+    public static final String KEY_SLOTS = "allow_slots";
 
     public static final String DEFAULT_PROMPT = "宝宝，要休息了";
 
@@ -133,5 +135,28 @@ public class Prefs {
 
     public static void setLockTipDone(Context c, boolean v) {
         get(c).edit().putBoolean(KEY_LOCK_TIP, v).apply();
+    }
+
+    /**
+     * 只允许观看的时段：每天生效的若干 "HH:mm-HH:mm"，逗号分隔；空串 = 不限制。
+     * 例："18:00-19:00,20:00-21:30"。
+     */
+    public static String slotsRaw(Context c) {
+        String s = get(c).getString(KEY_SLOTS, "");
+        return s == null ? "" : s.trim();
+    }
+
+    public static void setSlotsRaw(Context c, String v) {
+        get(c).edit().putString(KEY_SLOTS, v == null ? "" : v.trim()).apply();
+    }
+
+    public static List<Slots.Slot> slots(Context c) {
+        return Slots.parseAll(slotsRaw(c));
+    }
+
+    /** 当前时刻是否允许观看；没配置时段时永远允许 */
+    public static boolean allowedNow(Context c, long nowMs) {
+        List<Slots.Slot> s = slots(c);
+        return s.isEmpty() || Slots.contains(s, Slots.minuteOfDay(nowMs));
     }
 }

@@ -56,6 +56,9 @@ public class WatchService extends AccessibilityService {
         pendingReset = true;
     }
 
+    /** 时段外被踢回时，语音提示的最小间隔（孩子反复点开时不至于一直念） */
+    private static final long SCHEDULE_SPEAK_GAP_MS = 60 * 1000L;
+
     private Handler handler;
     private Runnable ticker;
 
@@ -65,6 +68,7 @@ public class WatchService extends AccessibilityService {
     private boolean targetForeground;
     private long lastForegroundTs;
     private long lastKickTs;
+    private long lastScheduleSpeakTs;
     private int saveCounter;
 
     private TextToSpeech tts;
@@ -113,7 +117,8 @@ public class WatchService extends AccessibilityService {
             targets = Prefs.targets(this);
             limitMs = Prefs.limitMs(this);
             updateForegroundState(now);
-            if (targetForeground && Prefs.blockedUntil(this) > now) {
+            if (targetForeground
+                    && (Prefs.blockedUntil(this) > now || !Prefs.allowedNow(this, now))) {
                 kick();
             }
         } catch (Throwable t) {
@@ -176,8 +181,20 @@ public class WatchService extends AccessibilityService {
             return;
         }
 
-        // 熄屏时不计时
+        // 熄屏时不计时，也不做时段判断
         if (!isScreenOn()) return;
+
+        // 不在允许观看的时段：立刻踢回并锁屏；这一轮的计时作废，
+        // 下一个允许时段开始时从头计时（不会把上个时段的时长带进来）。
+        if (!Prefs.allowedNow(this, now)) {
+            if (usedMs > 0) {
+                Log.i(TAG, "outside allowed window, reset used=" + usedMs);
+                usedMs = 0;
+                Prefs.setUsedMs(this, 0L);
+            }
+            kick();
+            return;
+        }
 
         usedMs += 1000L;
         if (usedMs >= limitMs) {
@@ -255,6 +272,10 @@ public class WatchService extends AccessibilityService {
      * 引擎不可用时直接执行 after，不影响锁屏。
      */
     private void speakPrompt(final Runnable after) {
+        speakText(Prefs.prompt(this), after);
+    }
+
+    private void speakText(final String text, final Runnable after) {
         final boolean[] finished = {false};
         final Runnable done = new Runnable() {
             @Override
@@ -281,7 +302,7 @@ public class WatchService extends AccessibilityService {
                         handler.post(done);
                     }
                 });
-                int r = tts.speak(Prefs.prompt(this), TextToSpeech.QUEUE_FLUSH, null, "rest");
+                int r = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "rest");
                 Prefs.get(this).edit()
                         .putInt("tts_result", r)
                         .putLong("tts_at", System.currentTimeMillis())
@@ -337,22 +358,49 @@ public class WatchService extends AccessibilityService {
         });
     }
 
-    /** 冷却期内又打开了目标 app：立刻再踢一次 */
+    /** 冷却期内 / 不在允许时段时又打开了目标 app：立刻再踢一次 */
     private void kick() {
         long now = System.currentTimeMillis();
         if (now - lastKickTs < KICK_DEBOUNCE_MS) return;
         lastKickTs = now;
-        Log.i(TAG, "kick during cooldown");
 
-        long left = (Prefs.blockedUntil(this) - now) / 1000L;
-        if (left > 0) {
-            toast("还在休息，剩 " + (left / 60) + " 分 " + (left % 60) + " 秒");
+        long blocked = Prefs.blockedUntil(this);
+        boolean outOfWindow = !Prefs.allowedNow(this, now);
+        boolean cooldown = blocked > now;
+
+        if (cooldown) {
+            Log.i(TAG, "kick during cooldown");
+            long left = (blocked - now) / 1000L;
+            if (left > 0) {
+                toast("还在休息，剩 " + (left / 60) + " 分 " + (left % 60) + " 秒");
+            } else {
+                toast("还没到时间哦～");
+            }
+        } else if (outOfWindow) {
+            Log.i(TAG, "kick outside allowed window");
+            toast("现在不是看动画的时间，" + Slots.nextText(Prefs.slots(this), now));
+            if (now - lastScheduleSpeakTs > SCHEDULE_SPEAK_GAP_MS) {
+                lastScheduleSpeakTs = now;
+                speakText("现在不是看动画的时间", null);
+            }
         } else {
             toast("还没到时间哦～");
         }
+
         pauseTargets();
-        muteMedia();
+        // 冷却期沿用原来的做法：把媒体音量压到 0（冷却到期会恢复）。
+        // 时段外不静音 —— 可能一整天都在时段外，静音会连带影响家长用别的 app。
+        if (cooldown) muteMedia();
         performGlobalAction(GLOBAL_ACTION_HOME);
+        if (outOfWindow && !cooldown) {
+            // 和到点限制一样，延迟 800ms 再杀进程，给播放器留出保存进度的时间
+            handler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    killTargets();
+                }
+            }, 800L);
+        }
         handler.postDelayed(new Runnable() {
             @Override
             public void run() {

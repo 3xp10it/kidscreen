@@ -3,6 +3,7 @@ package com.wb.kidscreen;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.NotificationManager;
+import android.app.TimePickerDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -14,6 +15,7 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -21,10 +23,12 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.TimePicker;
 import android.widget.Toast;
 
 import java.text.Collator;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -41,6 +45,7 @@ public class MainActivity extends Activity {
     private TextView targetsView;
     private EditText minutesView;
     private EditText promptView;
+    private LinearLayout slotBox;       // 已添加的允许时段列表
     private LinearLayout root;
     private TextToSpeech previewTts;
 
@@ -61,7 +66,7 @@ public class MainActivity extends Activity {
         BootReceiver.ensureWatchdog(getApplicationContext());
 
         addTitle("动画管家");
-        addHint("看动画的 app 连续用满设定时长，就自动退回桌面并锁屏。");
+        addHint("看动画的 app 连续用满设定时长，就自动退回桌面并锁屏。设置了允许时段后，时段外打开会立刻被锁屏。");
 
         statusView = addText("");
         statusView.setTextSize(14);
@@ -176,6 +181,24 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 saveMinutes();
+            }
+        });
+
+        addSpace();
+
+        // ---- 只允许观看的时段 ----
+        addText("只允许观看的时段（每天生效；不添加 = 不限制）").setTextSize(13);
+        addHint("点「添加时段」后滑动选择开始和结束时间（24 小时制），跨夜如 22:00-07:00 直接选即可。"
+                + "不在时段内打开目标 app，会立刻退回桌面并锁屏；每个时段开始时重新计时。");
+
+        slotBox = new LinearLayout(this);
+        slotBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(slotBox);
+
+        addButton("＋ 添加时段", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickNewSlot();
             }
         });
 
@@ -381,6 +404,11 @@ public class MainActivity extends Activity {
         sb.append("停止声音：").append(notif ? "已授权 ✓" : "未授权 ✗（点第④步）").append("\n");
         boolean locked = Prefs.lockTipDone(this);
         sb.append("卡片锁定：").append(locked ? "已确认 ✓" : "未确认（见下面的提示）").append("\n");
+        List<Slots.Slot> slots = Prefs.slots(this);
+        sb.append("允许时段：").append(slots.isEmpty() ? "不限制" : Slots.labels(slots)).append("\n");
+        if (!slots.isEmpty()) {
+            sb.append("时段状态：").append(Slots.nowText(slots, now)).append("\n");
+        }
         sb.append("上限：").append(limit / 60000).append(" 分钟\n");
         sb.append("已用：").append(fmt(used));
         if (blocked > now) {
@@ -421,6 +449,159 @@ public class MainActivity extends Activity {
             }
             targetsView.setText(names.toString());
         }
+
+        refreshSlots();
+    }
+
+    // ---------------- 允许时段 ----------------
+
+    private void refreshSlots() {
+        if (slotBox == null) return;
+        slotBox.removeAllViews();
+        List<Slots.Slot> list = Prefs.slots(this);
+        if (list.isEmpty()) {
+            TextView tv = new TextView(this);
+            tv.setText("当前：不限制（任何时间都能看）");
+            tv.setTextSize(13);
+            tv.setAlpha(0.7f);
+            slotBox.addView(tv);
+            return;
+        }
+        for (int i = 0; i < list.size(); i++) {
+            final int idx = i;
+            final Slots.Slot s = list.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView tv = new TextView(this);
+            tv.setText("每天 " + Slots.label(s));
+            tv.setTextSize(15);
+            tv.setPadding(0, dp(10), 0, dp(10));
+            tv.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    pickEditSlot(idx);
+                }
+            });
+            row.addView(tv, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(makeButton("修改", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    pickEditSlot(idx);
+                }
+            }));
+            row.addView(makeButton("删除", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    deleteSlot(idx);
+                }
+            }));
+            slotBox.addView(row);
+        }
+    }
+
+    private interface TimePicked {
+        void onPicked(int hour, int minute);
+    }
+
+    /** 弹出 24 小时制时间选择器（时钟表盘 / 滚轮，可直接点或滑动） */
+    private void pickTime(String title, int hour, int minute, final TimePicked cb) {
+        TimePickerDialog d = new TimePickerDialog(this,
+                new TimePickerDialog.OnTimeSetListener() {
+                    @Override
+                    public void onTimeSet(TimePicker view, int h, int m) {
+                        cb.onPicked(h, m);
+                    }
+                }, hour, minute, true);
+        d.setTitle(title);
+        d.show();
+    }
+
+    /** 新增时段：先选开始时间，再选结束时间 */
+    private void pickNewSlot() {
+        Calendar c = Calendar.getInstance();
+        final int sh = c.get(Calendar.HOUR_OF_DAY);
+        toast("第 1 步：选择开始时间");
+        pickTime("选择开始时间", sh, 0, new TimePicked() {
+            @Override
+            public void onPicked(int h1, int m1) {
+                final int start = h1 * 60 + m1;
+                toast("第 2 步：选择结束时间");
+                pickTime("选择结束时间", (h1 + 1) % 24, m1, new TimePicked() {
+                    @Override
+                    public void onPicked(int h2, int m2) {
+                        int end = h2 * 60 + m2;
+                        if (start == end) {
+                            toast("开始和结束时间不能相同");
+                            return;
+                        }
+                        Slots.Slot slot = new Slots.Slot(start, end);
+                        List<Slots.Slot> list = Prefs.slots(MainActivity.this);
+                        if (Slots.indexOfSame(list, slot) >= 0) {
+                            toast("这个时段已经有了");
+                            return;
+                        }
+                        list.add(slot);
+                        Slots.sort(list);
+                        Prefs.setSlotsRaw(MainActivity.this, Slots.join(list));
+                        toast("已添加：每天 " + Slots.label(slot));
+                        refresh();
+                    }
+                });
+            }
+        });
+    }
+
+    /** 修改已有时间段：依次重新选开始、结束时间 */
+    private void pickEditSlot(int idx) {
+        List<Slots.Slot> list = Prefs.slots(this);
+        if (idx < 0 || idx >= list.size()) return;
+        final Slots.Slot old = list.get(idx);
+        final int editIdx = idx;
+        toast("修改开始时间");
+        pickTime("修改开始时间", old.start / 60, old.start % 60, new TimePicked() {
+            @Override
+            public void onPicked(int h1, int m1) {
+                final int start = h1 * 60 + m1;
+                toast("修改结束时间");
+                pickTime("修改结束时间", old.end / 60, old.end % 60, new TimePicked() {
+                    @Override
+                    public void onPicked(int h2, int m2) {
+                        int end = h2 * 60 + m2;
+                        if (start == end) {
+                            toast("开始和结束时间不能相同");
+                            return;
+                        }
+                        Slots.Slot slot = new Slots.Slot(start, end);
+                        List<Slots.Slot> cur = Prefs.slots(MainActivity.this);
+                        for (int i = 0; i < cur.size(); i++) {
+                            if (i == editIdx) continue;
+                            Slots.Slot x = cur.get(i);
+                            if (x.start == slot.start && x.end == slot.end) {
+                                toast("这个时段已经有了");
+                                return;
+                            }
+                        }
+                        if (editIdx < 0 || editIdx >= cur.size()) return;
+                        cur.set(editIdx, slot);
+                        Slots.sort(cur);
+                        Prefs.setSlotsRaw(MainActivity.this, Slots.join(cur));
+                        toast("已修改为：每天 " + Slots.label(slot));
+                        refresh();
+                    }
+                });
+            }
+        });
+    }
+
+    private void deleteSlot(int idx) {
+        List<Slots.Slot> list = Prefs.slots(this);
+        if (idx < 0 || idx >= list.size()) return;
+        Slots.Slot s = list.remove(idx);
+        Prefs.setSlotsRaw(this, Slots.join(list));
+        toast("已删除时段：" + Slots.label(s));
+        refresh();
     }
 
     private String fmt(long ms) {
