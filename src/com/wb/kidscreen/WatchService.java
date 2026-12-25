@@ -39,16 +39,22 @@ public class WatchService extends AccessibilityService {
     private static final String TAG = "Kidscreen";
     private static final String CH_ID = "kidscreen";
 
-    /** 离开目标 app 超过这个时间，就认为这一轮结束，计时清零 */
-    private static final long RESET_GAP_MS = 30 * 60 * 1000L;
-    /** 冷却期内反复打开时，两次踢回的最小间隔 */
+    /**
+     * v2.1 起是「每日时长」：每个 app 每天最多看它自己的分钟数，当天用完就锁到第二天 0 点，
+     * 0 点后自动清零重新计时（不再有「休息一会儿又能再看一轮」）。
+     */
+
+    /** 锁定/时段外被踢回时，两次踢回的最小间隔 */
     private static final long KICK_DEBOUNCE_MS = 2500L;
 
     /**
-     * 家长在界面上改了限额，要求把这一轮计时和冷却都清零。
+     * 家长在界面上改了限额，要求把这一轮的计时和冷却都清零。
      * 界面和服务在同一个进程里，用静态标志传递最省事 —— 不需要广播，也不用重启服务。
      * 不清零的话会很难理解：限额从 30 分钟改成 2 分钟，已用的 1 分 15 秒还在，
      * 孩子看 45 秒就被限制了，看起来像「压根没过 2 分钟」。
+     *
+     * v2.0 起每个 app 单独计时：界面先把 Prefs 里对应 app 的计时/冷却清零，
+     * 再调 requestReset()，服务在下一个 tick 重新从 Prefs 读当前 app 的进度。
      */
     private static volatile boolean pendingReset = false;
 
@@ -56,17 +62,22 @@ public class WatchService extends AccessibilityService {
         pendingReset = true;
     }
 
-    /** 时段外被踢回时，语音提示的最小间隔（孩子反复点开时不至于一直念） */
+    /** 语音提示的最小间隔（孩子反复点开时不至于一直念） */
     private static final long SCHEDULE_SPEAK_GAP_MS = 60 * 1000L;
+
+    /** 到点锁屏后临时静音多久再恢复音量（只为了盖住 pause 生效前的声音，不静音一整晚） */
+    private static final long MUTE_HOLD_MS = 8 * 1000L;
 
     private Handler handler;
     private Runnable ticker;
 
     private Set<String> targets;
+    /** 当前前台的目标 app 包名；null = 当前不在任何目标 app 里 */
+    private String curPkg;
     private long limitMs;
     private long usedMs;
-    private boolean targetForeground;
-    private long lastForegroundTs;
+    /** 当前日期键（yyyyMMdd）：跨过 0 点要把内存里的今日已用重读（自动归零） */
+    private String curDay;
     private long lastKickTs;
     private long lastScheduleSpeakTs;
     private int saveCounter;
@@ -81,28 +92,20 @@ public class WatchService extends AccessibilityService {
 
         handler = new Handler(Looper.getMainLooper());
         targets = Prefs.targets(this);
-        limitMs = Prefs.limitMs(this);
-        usedMs = Prefs.usedMs(this);
-        targetForeground = false;
-        lastForegroundTs = System.currentTimeMillis();
+        curPkg = null;
+        usedMs = 0;
+        limitMs = 0;
 
-        // 重启/长时间闲置后，把上一轮的计时清掉。
-        // 否则会出现"昨天看了 25 分钟，今天开机只剩 5 分钟"这种怪事。
-        long lastActive = Prefs.lastActive(this);
-        if (usedMs > 0 && lastActive > 0
-                && System.currentTimeMillis() - lastActive > RESET_GAP_MS) {
-            usedMs = 0;
-            Prefs.setUsedMs(this, 0L);
-            Log.i(TAG, "stale session cleared (idle " +
-                    ((System.currentTimeMillis() - lastActive) / 60000) + " min)");
-        }
+        // 每日时长按日期键判断：昨天用掉的不会带进今天，不需要额外清理
+        long now = System.currentTimeMillis();
+        curDay = Prefs.dayKey(now);
 
         createChannel();
         startTicker();
         initTts();
 
-        // 上次被静音了但冷却早就过了（比如中途重启过）→ 把音量还回去
-        if (Prefs.isMuted(this) && Prefs.blockedUntil(this) <= System.currentTimeMillis()) {
+        // 上次被静音了但已经不在锁定状态（比如中途重启过）→ 把音量还回去
+        if (Prefs.isMuted(this) && !Prefs.anyCooldown(this, now)) {
             restoreMedia();
         }
     }
@@ -115,10 +118,11 @@ public class WatchService extends AccessibilityService {
         try {
             long now = System.currentTimeMillis();
             targets = Prefs.targets(this);
-            limitMs = Prefs.limitMs(this);
             updateForegroundState(now);
-            if (targetForeground
-                    && (Prefs.blockedUntil(this) > now || !Prefs.allowedNow(this, now))) {
+            if (curPkg != null
+                    && (Prefs.appBlockedUntil(this, curPkg) > now
+                    || Prefs.appLimitMs(this, curPkg) <= 0
+                    || !Prefs.allowedNow(this, now))) {
                 kick();
             }
         } catch (Throwable t) {
@@ -143,40 +147,42 @@ public class WatchService extends AccessibilityService {
 
     private void tick() {
         long now = System.currentTimeMillis();
-        limitMs = Prefs.limitMs(this);
         targets = Prefs.targets(this);
 
-        // 家长改过限额：这一轮从头开始，冷却也一起解除
-        if (pendingReset) {
-            pendingReset = false;
-            usedMs = 0;
-            Prefs.setUsedMs(this, 0L);
-            Prefs.setBlockedUntil(this, 0L);
-            restoreMedia();
-            Log.i(TAG, "reset by settings change");
+        // 跨过 0 点：今日已用自动归零（Prefs.appUsedMs 按日期判断），内存里的 usedMs 也要重读
+        String today = Prefs.dayKey(now);
+        if (!today.equals(curDay)) {
+            curDay = today;
+            if (curPkg != null) {
+                usedMs = Prefs.appUsedMs(this, curPkg, now);
+            }
+            Log.i(TAG, "new day: " + today + " used reset");
         }
 
-        // 冷却到期自动解除，并把音量还回去
-        long blocked = Prefs.blockedUntil(this);
-        if (blocked > 0 && now >= blocked) {
-            Prefs.setBlockedUntil(this, 0L);
+        // 家长改过设置：界面已经把 Prefs 里对应 app 的计时/锁定清零，这里重新读一遍
+        if (pendingReset) {
+            pendingReset = false;
+            if (curPkg != null) {
+                usedMs = Prefs.appUsedMs(this, curPkg, now);
+                limitMs = Prefs.appLimitMs(this, curPkg);
+            }
+            if (Prefs.isMuted(this) && !Prefs.anyCooldown(this, now)) restoreMedia();
+            Log.i(TAG, "reload state after settings change");
+        }
+
+        // 锁定都到期了（过了 0 点），把音量还回去
+        if (Prefs.isMuted(this) && !Prefs.anyCooldown(this, now)) {
             restoreMedia();
         }
 
         updateForegroundState(now);
 
-        if (!targetForeground) {
-            // 长时间没碰目标 app → 这一轮作废，重新计时
-            if (usedMs > 0 && now - lastForegroundTs > RESET_GAP_MS) {
-                usedMs = 0;
-                Prefs.setUsedMs(this, 0L);
-                Log.i(TAG, "session reset (idle gap)");
-            }
-            return;
-        }
+        if (curPkg == null) return;
 
-        // 冷却期内又打开了：直接踢回去
-        if (Prefs.blockedUntil(this) > now) {
+        limitMs = Prefs.appLimitMs(this, curPkg);
+
+        // 今天的时间已用完（锁到 0 点）：直接踢回去
+        if (Prefs.appBlockedUntil(this, curPkg) > now) {
             kick();
             return;
         }
@@ -184,15 +190,22 @@ public class WatchService extends AccessibilityService {
         // 熄屏时不计时，也不做时段判断
         if (!isScreenOn()) return;
 
-        // 不在允许观看的时段：立刻踢回并锁屏；这一轮的计时作废，
-        // 下一个允许时段开始时从头计时（不会把上个时段的时长带进来）。
-        if (!Prefs.allowedNow(this, now)) {
-            if (usedMs > 0) {
-                Log.i(TAG, "outside allowed window, reset used=" + usedMs);
-                usedMs = 0;
-                Prefs.setUsedMs(this, 0L);
-            }
+        // 时长设为 0：完全不让看这个 app，打开就立刻踢回并锁屏（没有冷却期，每次打开都踢）
+        if (limitMs <= 0) {
             kick();
+            return;
+        }
+
+        // 不在允许观看的时段：立刻踢回并锁屏。今日已用不清零 —— 每天的额度是一整天的，
+        // 不会因为到了下一个允许时段就重新给一份。
+        if (!Prefs.allowedNow(this, now)) {
+            kick();
+            return;
+        }
+
+        // 今天已用满但锁定标记丢了（极端情况兜底）：直接按到点处理
+        if (usedMs >= limitMs) {
+            trigger();
             return;
         }
 
@@ -203,29 +216,35 @@ public class WatchService extends AccessibilityService {
         }
         if (++saveCounter >= 10) {
             saveCounter = 0;
-            Prefs.setUsedMs(this, usedMs);
-            Prefs.setLastActive(this, now);
+            Prefs.setAppUsedMs(this, curPkg, usedMs, now);
+            Prefs.setAppLastActive(this, curPkg, now);
         }
     }
 
-    /** 轮询当前前台包名，更新 targetForeground */
+    /** 轮询当前前台包名，更新 curPkg；切换 app 时把上一个 app 的进度落盘 */
     private void updateForegroundState(long now) {
         String fg = currentForegroundPkg();
         if (fg == null) return;                 // 查不到就维持原状，不轻易翻转
         boolean isTarget = targets != null && targets.contains(fg);
 
         if (isTarget) {
-            if (!targetForeground) {
-                targetForeground = true;
-                lastForegroundTs = now;
-                Prefs.setLastActive(this, now);
-                Log.i(TAG, "target entered: " + fg + " used=" + usedMs);
+            if (!fg.equals(curPkg)) {
+                if (curPkg != null) {
+                    Prefs.setAppUsedMs(this, curPkg, usedMs, now);
+                    Prefs.setAppLastActive(this, curPkg, now);
+                    Log.i(TAG, "target left (" + fg + "), used=" + usedMs + " for " + curPkg);
+                }
+                curPkg = fg;
+                usedMs = Prefs.appUsedMs(this, fg, now);
+                limitMs = Prefs.appLimitMs(this, fg);
+                Prefs.setAppLastActive(this, fg, now);
+                Log.i(TAG, "target entered: " + fg + " used=" + usedMs + " limit=" + limitMs);
             }
-        } else if (targetForeground) {
-            targetForeground = false;
-            lastForegroundTs = now;
-            Prefs.setUsedMs(this, usedMs);
-            Log.i(TAG, "target left (" + fg + "), used=" + usedMs);
+        } else if (curPkg != null) {
+            Prefs.setAppUsedMs(this, curPkg, usedMs, now);
+            Prefs.setAppLastActive(this, curPkg, now);
+            Log.i(TAG, "target left (" + fg + "), used=" + usedMs + " for " + curPkg);
+            curPkg = null;
         }
     }
 
@@ -319,65 +338,84 @@ public class WatchService extends AccessibilityService {
         done.run();
     }
 
-    /** 时间到：停播放 → 退桌面 → 语音提示 → 锁屏，并进入冷却期 */
+    /** 今天的时间用完：停播放 → 退桌面 → 语音提示 → 锁屏，并把这个 app 锁到第二天 0 点 */
     private void trigger() {
         long now = System.currentTimeMillis();
-        Log.i(TAG, "TRIGGER at used=" + usedMs);
+        final String pkg = curPkg;
+        Log.i(TAG, "TRIGGER at used=" + usedMs + " limit=" + limitMs + " for " + pkg);
 
-        targetForeground = false;
-        lastForegroundTs = now;
+        curPkg = null;
+
+        if (pkg != null) {
+            // 今日已用保留在「已满」状态，锁到第二天 0 点；0 点后按日期自动归零
+            Prefs.setAppUsedMs(this, pkg, Math.max(usedMs, limitMs), now);
+            Prefs.setAppBlockedUntil(this, pkg, Prefs.nextMidnight(now));
+        }
         usedMs = 0;
-
-        Prefs.setUsedMs(this, 0L);
-        Prefs.setBlockedUntil(this, now + Prefs.cooldownMs(this));
         Prefs.bumpTrigger(this);
 
-        notifyUser("时间到啦，已经帮你关掉了。休息一下眼睛吧～");
+        notifyUser("今天的时间用完啦，明天再来吧～");
 
         // 顺序很重要：
         // 1) 先停播放，避免"听得到声音、看不到画面"让孩子更闹
-        pauseTargets();
+        pauseTargets(pkg);
         // 2) 立刻退回桌面，让画面消失
         performGlobalAction(GLOBAL_ACTION_HOME);
         // 3) 延迟再杀进程：pause 是异步 Binder 调用，被限制的 app 收到 pause 后
         //    通常要把播放进度写盘；紧接着 kill 会让这次写入来不及落盘，
-        //    解除限制后再进来就丢了进度、只能从头播。
+        //    明天再进来就丢了进度、只能从头播。
         handler.postDelayed(new Runnable() {
             @Override
             public void run() {
-                killTargets();
+                killTargets(pkg);
             }
         }, 800L);
         // 3) 说一句提示，说完再锁屏（语音不会被锁屏打断）
         speakPrompt(new Runnable() {
             @Override
             public void run() {
+                // 锁屏后临时静音几秒（盖住 pause 生效前漏出的声音），随后恢复，
+                // 不会因为「锁到 0 点」就把平板静音一整晚、影响家长用别的 app。
                 muteMedia();
                 lockScreen();
+                handler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        restoreMedia();
+                    }
+                }, MUTE_HOLD_MS);
             }
         });
     }
 
-    /** 冷却期内 / 不在允许时段时又打开了目标 app：立刻再踢一次 */
+    /** 今日已用完 / 时长为 0 / 不在允许时段时又打开了目标 app：立刻再踢一次 */
     private void kick() {
         long now = System.currentTimeMillis();
         if (now - lastKickTs < KICK_DEBOUNCE_MS) return;
         lastKickTs = now;
 
-        long blocked = Prefs.blockedUntil(this);
+        final String pkg = curPkg;
+        long blocked = pkg != null ? Prefs.appBlockedUntil(this, pkg) : 0L;
         boolean outOfWindow = !Prefs.allowedNow(this, now);
         boolean cooldown = blocked > now;
+        boolean zeroLimit = pkg != null && Prefs.appLimitMs(this, pkg) <= 0;
 
         if (cooldown) {
-            Log.i(TAG, "kick during cooldown");
-            long left = (blocked - now) / 1000L;
-            if (left > 0) {
-                toast("还在休息，剩 " + (left / 60) + " 分 " + (left % 60) + " 秒");
-            } else {
-                toast("还没到时间哦～");
+            Log.i(TAG, "kick daily limit reached: " + pkg);
+            toast("今天的时间用完啦，明天再来吧");
+            if (now - lastScheduleSpeakTs > SCHEDULE_SPEAK_GAP_MS) {
+                lastScheduleSpeakTs = now;
+                speakText("今天的时间用完啦，明天再来吧", null);
+            }
+        } else if (zeroLimit) {
+            Log.i(TAG, "kick zero limit: " + pkg);
+            toast("这个 app 不能看哦");
+            if (now - lastScheduleSpeakTs > SCHEDULE_SPEAK_GAP_MS) {
+                lastScheduleSpeakTs = now;
+                speakText("这个不能看哦", null);
             }
         } else if (outOfWindow) {
-            Log.i(TAG, "kick outside allowed window");
+            Log.i(TAG, "kick outside allowed window: " + pkg);
             toast("现在不是看动画的时间，" + Slots.nextText(Prefs.slots(this), now));
             if (now - lastScheduleSpeakTs > SCHEDULE_SPEAK_GAP_MS) {
                 lastScheduleSpeakTs = now;
@@ -387,17 +425,16 @@ public class WatchService extends AccessibilityService {
             toast("还没到时间哦～");
         }
 
-        pauseTargets();
-        // 冷却期沿用原来的做法：把媒体音量压到 0（冷却到期会恢复）。
-        // 时段外不静音 —— 可能一整天都在时段外，静音会连带影响家长用别的 app。
-        if (cooldown) muteMedia();
+        pauseTargets(pkg);
+        // 不再整段静音：锁定是到 0 点的，静音会把平板静音一整晚、影响家长用别的 app；
+        // 停播放 + 退桌面 + 延迟杀进程已经足够让声音停下来。
         performGlobalAction(GLOBAL_ACTION_HOME);
-        if (outOfWindow && !cooldown) {
+        if (!cooldown) {
             // 和到点限制一样，延迟 800ms 再杀进程，给播放器留出保存进度的时间
             handler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    killTargets();
+                    killTargets(pkg);
                 }
             }, 800L);
         }
@@ -409,12 +446,20 @@ public class WatchService extends AccessibilityService {
         }, 600L);
     }
 
-    /** 尽力结束目标 app 的进程，让它彻底停止播放 */
-    private void killTargets() {
-        if (targets == null) return;
+    /** 尽力结束指定 app（null = 所有目标 app）的进程，让它彻底停止播放 */
+    private void killTargets(String pkg) {
         try {
             ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
             if (am == null) return;
+            if (pkg != null) {
+                try {
+                    am.killBackgroundProcesses(pkg);
+                    Log.i(TAG, "killed background: " + pkg);
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
+            if (targets == null) return;
             for (String p : targets) {
                 try {
                     am.killBackgroundProcesses(p);
@@ -427,8 +472,8 @@ public class WatchService extends AccessibilityService {
         }
     }
 
-    /** 暂停目标 app 的媒体播放（需要"通知使用权"，否则拿不到 MediaController） */
-    private void pauseTargets() {
+    /** 暂停指定 app（null = 所有目标 app）的媒体播放（需要"通知使用权"，否则拿不到 MediaController） */
+    private void pauseTargets(String pkg) {
         try {
             MediaSessionManager msm =
                     (MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
@@ -438,10 +483,12 @@ public class WatchService extends AccessibilityService {
             if (list == null) return;
             for (MediaController c : list) {
                 try {
-                    String pkg = c.getPackageName();
-                    if (targets != null && targets.contains(pkg)) {
+                    String p = c.getPackageName();
+                    boolean hit = pkg != null ? pkg.equals(p)
+                            : (targets != null && targets.contains(p));
+                    if (hit) {
                         c.getTransportControls().pause();
-                        Log.i(TAG, "paused media: " + pkg);
+                        Log.i(TAG, "paused media: " + p);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -451,7 +498,7 @@ public class WatchService extends AccessibilityService {
         }
     }
 
-    /** 把媒体音量压到 0（记住原值，冷却结束后恢复） */
+    /** 把媒体音量压到 0（记住原值，稍后/冷却结束后恢复） */
     private void muteMedia() {
         try {
             AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
@@ -561,8 +608,8 @@ public class WatchService extends AccessibilityService {
         if (handler != null && ticker != null) {
             handler.removeCallbacks(ticker);
         }
-        if (targetForeground) {
-            Prefs.setUsedMs(this, usedMs);
+        if (curPkg != null) {
+            Prefs.setAppUsedMs(this, curPkg, usedMs, System.currentTimeMillis());
         }
         try {
             if (tts != null) {

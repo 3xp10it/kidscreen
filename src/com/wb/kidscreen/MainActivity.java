@@ -42,7 +42,7 @@ public class MainActivity extends Activity {
     private LinearLayout fixPanel;      // 无障碍没在运行时的修复卡片
     private TextView fixText;
     private LinearLayout lockPanel;     // 「锁定最近任务卡片」提醒
-    private TextView targetsView;
+    private LinearLayout appBox;        // 已选 app 及各自时长列表
     private EditText minutesView;
     private EditText promptView;
     private LinearLayout slotBox;       // 已添加的允许时段列表
@@ -66,7 +66,7 @@ public class MainActivity extends Activity {
         BootReceiver.ensureWatchdog(getApplicationContext());
 
         addTitle("动画管家");
-        addHint("看动画的 app 连续用满设定时长，就自动退回桌面并锁屏。设置了允许时段后，时段外打开会立刻被锁屏。");
+        addHint("每个被限制的 app 每天用满自己的时长，就自动退回桌面并锁屏（第二天 0 点重新计时）。设置了允许时段后，时段外打开会立刻被锁屏。");
 
         statusView = addText("");
         statusView.setTextSize(14);
@@ -166,18 +166,21 @@ public class MainActivity extends Activity {
             }
         });
 
-        targetsView = addText("");
-        targetsView.setTextSize(13);
+        addText("已选 app 与各自每日时长").setTextSize(13);
+        appBox = new LinearLayout(this);
+        appBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(appBox);
 
         addSpace();
 
-        addText("每次允许观看（分钟）").setTextSize(13);
+        addText("默认每日时长（分钟）").setTextSize(13);
+        addHint("每个 app 每天最多能看的分钟数，当天用完就锁到第二天 0 点。没有单独设置的 app 都用这个数（默认 30 分钟）；填 0 = 完全不让看。要单独设置某个 app，点上面列表里的「改时长」。");
         minutesView = new EditText(this);
         minutesView.setInputType(InputType.TYPE_CLASS_NUMBER);
         minutesView.setText(String.valueOf(Prefs.limitMin(this)));
         root.addView(minutesView);
 
-        addButton("保存时长", new View.OnClickListener() {
+        addButton("保存默认时长", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 saveMinutes();
@@ -189,7 +192,7 @@ public class MainActivity extends Activity {
         // ---- 只允许观看的时段 ----
         addText("只允许观看的时段（每天生效；不添加 = 不限制）").setTextSize(13);
         addHint("点「添加时段」后滑动选择开始和结束时间（24 小时制），跨夜如 22:00-07:00 直接选即可。"
-                + "不在时段内打开目标 app，会立刻退回桌面并锁屏；每个时段开始时重新计时。");
+                + "不在时段内打开目标 app，会立刻退回桌面并锁屏。每日时长按自然日累计，每天 0 点清零。");
 
         slotBox = new LinearLayout(this);
         slotBox.setOrientation(LinearLayout.VERTICAL);
@@ -251,8 +254,8 @@ public class MainActivity extends Activity {
         addButton("清零计时 / 解除冷却", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                Prefs.setUsedMs(MainActivity.this, 0L);
-                Prefs.setBlockedUntil(MainActivity.this, 0L);
+                Prefs.resetAllAppState(MainActivity.this);
+                WatchService.requestReset();
                 toast("已清零");
                 refresh();
             }
@@ -383,9 +386,6 @@ public class MainActivity extends Activity {
 
     private void refresh() {
         int st = SvcState.get(this);
-        long used = Prefs.usedMs(this);
-        long limit = Prefs.limitMs(this);
-        long blocked = Prefs.blockedUntil(this);
         long now = System.currentTimeMillis();
 
         StringBuilder sb = new StringBuilder();
@@ -409,12 +409,8 @@ public class MainActivity extends Activity {
         if (!slots.isEmpty()) {
             sb.append("时段状态：").append(Slots.nowText(slots, now)).append("\n");
         }
-        sb.append("上限：").append(limit / 60000).append(" 分钟\n");
-        sb.append("已用：").append(fmt(used));
-        if (blocked > now) {
-            sb.append("\n冷却中：还剩 ").append((blocked - now) / 1000).append(" 秒");
-        }
-        sb.append("\n触发次数：").append(Prefs.triggerCount(this));
+        sb.append("默认每日时长：").append(Prefs.limitMin(this)).append(" 分钟（未单独设置的 app 用这个）\n");
+        sb.append("触发次数：").append(Prefs.triggerCount(this));
         sb.append("\n最近一次：").append(Prefs.lastTriggerText(this));
         statusView.setText(sb.toString());
 
@@ -438,19 +434,151 @@ public class MainActivity extends Activity {
         lockPanel.setVisibility(
                 st == SvcState.ON && !Prefs.lockTipDone(this) ? View.VISIBLE : View.GONE);
 
-        Set<String> t = Prefs.targets(this);
-        if (t.isEmpty()) {
-            targetsView.setText("尚未选择 app");
-        } else {
-            PackageManager pm = getPackageManager();
-            StringBuilder names = new StringBuilder("已选 " + t.size() + " 个：");
-            for (String p : t) {
-                names.append("\n· ").append(labelOf(pm, p));
-            }
-            targetsView.setText(names.toString());
-        }
-
+        refreshApps();
         refreshSlots();
+    }
+
+    // ---------------- 已选 app 与各自时长 ----------------
+
+    private void refreshApps() {
+        if (appBox == null) return;
+        appBox.removeAllViews();
+        final Set<String> t = Prefs.targets(this);
+        if (t.isEmpty()) {
+            TextView tv = new TextView(this);
+            tv.setText("尚未选择 app（点上面的「② 选择要限制的 app」）");
+            tv.setTextSize(13);
+            tv.setAlpha(0.7f);
+            appBox.addView(tv);
+            return;
+        }
+        final PackageManager pm = getPackageManager();
+        final Collator c = Collator.getInstance(Locale.CHINA);
+        List<String> list = new ArrayList<String>(t);
+        Collections.sort(list, new Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                return c.compare(labelOf(pm, a), labelOf(pm, b));
+            }
+        });
+        long now = System.currentTimeMillis();
+        for (final String p : list) {
+            final String label = labelOf(pm, p);
+            boolean custom = Prefs.hasAppLimit(this, p);
+            int lim = Prefs.appLimitMin(this, p);
+            long used = Prefs.appUsedMs(this, p, now);
+            long blocked = Prefs.appBlockedUntil(this, p);
+            StringBuilder info = new StringBuilder();
+            if (lim <= 0) {
+                info.append("0 分钟（不让看").append(custom ? "，单独设置" : "，默认").append("）");
+            } else {
+                info.append(lim).append(" 分钟").append(custom ? "（单独设置）" : "（默认）");
+            }
+            info.append(" · 今日已用 ").append(fmt(used));
+            if (blocked > now) {
+                info.append(" · 今日已用完，明天 0 点恢复");
+            }
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView tv = new TextView(this);
+            tv.setText(label + "\n" + info);
+            tv.setTextSize(14);
+            tv.setPadding(0, dp(8), dp(8), dp(8));
+            tv.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    editAppLimit(p, label);
+                }
+            });
+            row.addView(tv, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(makeButton("改时长", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    editAppLimit(p, label);
+                }
+            }));
+            appBox.addView(row);
+        }
+    }
+
+    /** 给某个 app 单独设置每日时长；可恢复默认 */
+    private void editAppLimit(final String pkg, final String label) {
+        final int cur = Prefs.appLimitMin(this, pkg);
+        final boolean custom = Prefs.hasAppLimit(this, pkg);
+        final EditText et = new EditText(this);
+        et.setInputType(InputType.TYPE_CLASS_NUMBER);
+        et.setText(String.valueOf(cur));
+        et.setSelection(et.getText().length());
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        box.setPadding(pad, dp(4), pad, 0);
+        box.addView(et);
+        TextView tip = new TextView(this);
+        tip.setTextSize(12);
+        tip.setAlpha(0.7f);
+        tip.setText("单位：分钟（0 ~ 600），每天 0 点清零。填 0 = 完全不让看这个 app（打开就退回桌面并锁屏）。"
+                + (custom ? "\n当前是单独设置的时长。" : "\n当前未单独设置，用的是默认时长。")
+                + "\n点「恢复默认」= 用默认时长 " + Prefs.limitMin(this) + " 分钟。");
+        box.addView(tip);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle(label + " 的每日时长")
+                .setView(box)
+                .setPositiveButton("保存", null)
+                .setNeutralButton("恢复默认", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.setOnShowListener(new android.content.DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(android.content.DialogInterface di) {
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        int val;
+                        try {
+                            val = Integer.parseInt(et.getText().toString().trim());
+                        } catch (Throwable t) {
+                            toast("请输入数字");
+                            return;
+                        }
+                        if (val < 0 || val > 600) {
+                            toast("请输入 0 ~ 600");
+                            return;
+                        }
+                        int old = Prefs.appLimitMin(MainActivity.this, pkg);
+                        boolean changed = val != old || !custom;
+                        Prefs.setAppLimitMin(MainActivity.this, pkg, val);
+                        if (changed) {
+                            // 改了时长就重开这个 app 的一轮计时和冷却
+                            Prefs.resetAppState(MainActivity.this, pkg);
+                            WatchService.requestReset();
+                            toast(label + "：" + (val == 0 ? "已设为不让看" : "已设为每天 " + val + " 分钟")
+                                    + "，今日计时从 0 开始");
+                        } else {
+                            toast(label + "：已设为 " + (val == 0 ? "不让看" : val + " 分钟"));
+                        }
+                        dlg.dismiss();
+                        refresh();
+                    }
+                });
+                dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        Prefs.clearAppLimit(MainActivity.this, pkg);
+                        Prefs.resetAppState(MainActivity.this, pkg);
+                        WatchService.requestReset();
+                        int dl = Prefs.limitMin(MainActivity.this);
+                        toast(label + "：已恢复默认每日时长 " + (dl == 0 ? "不让看" : dl + " 分钟"));
+                        dlg.dismiss();
+                        refresh();
+                    }
+                });
+            }
+        });
+        dlg.show();
     }
 
     // ---------------- 允许时段 ----------------
@@ -625,21 +753,24 @@ public class MainActivity extends Activity {
             toast("请输入数字");
             return;
         }
-        if (v < 1 || v > 600) {
-            toast("请输入 1 ~ 600");
+        if (v < 0 || v > 600) {
+            toast("请输入 0 ~ 600");
             return;
         }
         int old = Prefs.limitMin(this);
         Prefs.get(this).edit().putInt(Prefs.KEY_LIMIT_MIN, v).apply();
         if (v != old) {
-            // 改了限额就重开一轮：不清零的话，之前用掉的时间会算进新限额里，
+            // 默认时长变了：把没有单独设置的 app 重新开一轮（单独设置过的不受影响）。
+            // 不清零的话，之前用掉的时间会算进新限额里，
             // 看起来像「压根没过 N 分钟就被限制了」。
-            Prefs.setUsedMs(this, 0L);
-            Prefs.setBlockedUntil(this, 0L);
+            for (String p : Prefs.targets(this)) {
+                if (!Prefs.hasAppLimit(this, p)) Prefs.resetAppState(this, p);
+            }
             WatchService.requestReset();
-            toast("已保存：" + v + " 分钟，计时和冷却都从 0 开始");
+            toast("已保存默认每日时长：" + (v == 0 ? "不让看" : v + " 分钟")
+                    + "，未单独设置的 app 今日计时从 0 开始");
         } else {
-            toast("已保存：" + v + " 分钟");
+            toast("已保存默认每日时长：" + (v == 0 ? "不让看" : v + " 分钟"));
         }
         refresh();
     }
@@ -783,8 +914,8 @@ public class MainActivity extends Activity {
                             if (checked[i]) sel.add(pkgs.get(i));
                         }
                         Prefs.setTargets(MainActivity.this, sel);
-                        Prefs.setUsedMs(MainActivity.this, 0L);
-                        Prefs.setBlockedUntil(MainActivity.this, 0L);
+                        Prefs.resetAllAppState(MainActivity.this);
+                        WatchService.requestReset();
                         toast("已保存 " + sel.size() + " 个 app");
                         refresh();
                     }
